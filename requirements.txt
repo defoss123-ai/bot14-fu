@@ -1,0 +1,5 @@
+PySide6>=6.7
+SQLAlchemy>=2.0
+ccxt>=4.3
+cryptography>=42.0
+pandas>=2.2
