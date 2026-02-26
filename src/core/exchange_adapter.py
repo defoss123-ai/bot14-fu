@@ -40,6 +40,7 @@ class ExchangeAdapter:
 
     @staticmethod
     def _build_ccxt_config(creds: dict[str, str]) -> dict[str, object]:
+        exchange_class = getattr(ccxt, self.exchange_name.lower())
         cfg: dict[str, object] = {
             "apiKey": creds.get("api_key", ""),
             "secret": creds.get("api_secret", ""),
@@ -220,6 +221,12 @@ class ExchangeAdapter:
 
     def create_market_order(self, symbol: str, side: str, qty: float, reduce_only: bool = False):
         symbol = self.resolve_futures_symbol(symbol)
+        return self._retry(self.client.fetch_ticker, symbol)
+
+    def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int):
+        return self._retry(self.client.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit)
+
+    def create_market_order(self, symbol: str, side: str, qty: float, reduce_only: bool = False):
         params = {"reduceOnly": reduce_only}
         return self._retry(self.client.create_order, symbol, "market", side.lower(), qty, None, params)
 
@@ -243,6 +250,9 @@ class ExchangeAdapter:
 
     def fetch_open_position(self, symbol: str) -> PositionInfo:
         symbol = self.resolve_futures_symbol(symbol)
+        return self._retry(self.client.cancel_order, order_id, symbol)
+
+    def fetch_open_position(self, symbol: str) -> PositionInfo:
         if not hasattr(self.client, "fetch_positions"):
             raise NotSupportedError("Биржа не поддерживает fetch_positions для LIVE reconcile")
 
@@ -304,3 +314,13 @@ class ExchangeAdapter:
         else:
             rounded = round(value / tick) * tick if tick > 0 else value
         return float(f"{rounded:.{precision}f}")
+    def round_down(value: float, step: float, precision: int) -> float:
+        if step <= 0:
+            return float(f"{value:.{precision}f}")
+        return float(f"{math.floor(value / step) * step:.{precision}f}")
+
+    @staticmethod
+    def round_price(value: float, tick: float, precision: int) -> float:
+        if tick <= 0:
+            return float(f"{value:.{precision}f}")
+        return float(f"{round(value / tick) * tick:.{precision}f}")

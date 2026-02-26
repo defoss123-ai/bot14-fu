@@ -42,31 +42,6 @@ class TradeCreate:
     sl_order_id: str | None = None
 
 
-def to_pair_dto(pair_orm: Pair) -> PairDTO:
-    return PairDTO(
-        id=pair_orm.id,
-        exchange=pair_orm.exchange,
-        symbol=pair_orm.symbol,
-        status=pair_orm.status,
-        cycle=pair_orm.cycle,
-        pnl_usdt=float(pair_orm.pnl_usdt),
-        pnl_pct=float(pair_orm.pnl_pct),
-        closed_trades=int(pair_orm.closed_trades),
-        autostart=bool(pair_orm.autostart),
-        config_json=pair_orm.config_json,
-    )
-
-
-def to_api_credential_dto(cred_orm: ApiCredential) -> ApiCredentialDTO:
-    return ApiCredentialDTO(
-        exchange=cred_orm.exchange,
-        api_key_enc=cred_orm.api_key_enc,
-        api_secret_enc=cred_orm.api_secret_enc,
-        password_enc=cred_orm.password_enc,
-        last_test_ok_at=cred_orm.last_test_ok_at,
-    )
-
-
 class Repository:
     def __init__(self, session_factory: Callable[[], Session]):
         self._session_factory = session_factory
@@ -83,33 +58,25 @@ class Repository:
         finally:
             session.close()
 
-    def get_all_pairs(self) -> list[PairDTO]:
+    def list_pairs(self) -> list[Pair]:
         with self._session() as session:
-            return [to_pair_dto(p) for p in session.scalars(select(Pair).order_by(Pair.id)).all()]
+            return list(session.scalars(select(Pair).order_by(Pair.id)).all())
 
-    def list_pairs(self) -> list[PairDTO]:
-        return self.get_all_pairs()
-
-    def get_pair_by_id(self, pair_id: int) -> PairDTO | None:
+    def get_pair(self, pair_id: int) -> Pair | None:
         with self._session() as session:
-            pair = session.get(Pair, pair_id)
-            return to_pair_dto(pair) if pair else None
+            return session.get(Pair, pair_id)
 
-    def get_pair(self, pair_id: int) -> PairDTO | None:
-        return self.get_pair_by_id(pair_id)
-
-    def add_pair(self, exchange: str, symbol: str) -> PairDTO:
-        clean_exchange = exchange.strip().upper()
+    def add_pair(self, exchange: str, symbol: str) -> Pair:
         clean_symbol = symbol.strip().upper()
         with self._session() as session:
-            exists = session.scalars(select(Pair).where(Pair.exchange == clean_exchange, Pair.symbol == clean_symbol)).first()
+            exists = session.scalars(select(Pair).where(Pair.exchange == exchange, Pair.symbol == clean_symbol)).first()
             if exists:
-                raise DuplicatePairError(f"Пара уже существует: {clean_exchange} {clean_symbol}")
-            pair = Pair(exchange=clean_exchange, symbol=clean_symbol, status="STOPPED", cycle=0, autostart=False)
+                raise DuplicatePairError(f"Пара уже существует: {exchange} {clean_symbol}")
+            pair = Pair(exchange=exchange, symbol=clean_symbol, status="STOPPED", cycle=0, autostart=False)
             session.add(pair)
             session.flush()
             session.refresh(pair)
-            return to_pair_dto(pair)
+            return pair
 
     def delete_pair(self, pair_id: int) -> None:
         with self._session() as session:
@@ -294,6 +261,8 @@ class Repository:
             "sl_margin_pct": "3",
             "break_even_enabled": "true",
             "break_even_trigger_pct": "2",
+            "direction": "BOTH",
+            "strategy_name": "Trend Pullback",
             "max_spread_pct": "1.0",
             "min_atr_pct": "0.05",
             "max_atr_pct": "5.0",
