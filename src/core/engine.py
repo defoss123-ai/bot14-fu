@@ -197,6 +197,11 @@ class TradingEngine(QObject):
 
     def _process_open_positions(self) -> None:
         for pos in self.position_manager.list_positions():
+            if self.repository.get_pair_by_id(pos.pair_id) is None:
+                self.position_manager.close_position(pos.pair_id)
+                self._runtime_configs.pop(pos.pair_id, None)
+                self._brackets.pop(pos.pair_id, None)
+                continue
             cfg = self._runtime_config(pos.pair_id)
             mode = self._pair_mode(cfg)
             snap = self.market_data.get_snapshot(pos.pair_id)
@@ -238,17 +243,46 @@ class TradingEngine(QObject):
         adapter = ExchangeAdapter(exchange, creds)
         pos = self._build_position(pair_id, exchange, symbol, side, entry_df, cfg)
         info = adapter.get_market_info(symbol)
-        qty = ExchangeAdapter.round_down(pos.qty, info.step_size, info.qty_precision)
+        qty_raw = pos.qty
+        qty = ExchangeAdapter.round_down(qty_raw, info.step_size, info.qty_precision)
         if qty <= 0:
-            raise RuntimeError("Некорректный размер позиции")
+            raise RuntimeError("Некорректный размер позиции после округления")
         if info.min_qty > 0 and qty < info.min_qty:
-            raise RuntimeError(f"Размер позиции меньше min_qty: {qty} < {info.min_qty}")
+            LOGGER.error("Отклонён ордер: qty_final меньше min_qty | qty_final=%.10f min_qty=%.10f", qty, info.min_qty)
+            raise RuntimeError(f"Размер позиции меньше минимального лота биржи: {qty} < {info.min_qty}")
         notional = qty * pos.entry_price
         if info.min_notional > 0 and notional < info.min_notional:
-            raise RuntimeError(f"Номинал позиции меньше min_notional: {notional:.6f} < {info.min_notional}")
+            LOGGER.error(
+                "Отклонён ордер: notional меньше min_notional | qty_final=%.10f entry_price=%.10f notional=%.10f min_notional=%.10f",
+                qty,
+                pos.entry_price,
+                notional,
+                info.min_notional,
+            )
+            raise RuntimeError(f"Номинал позиции меньше минимального для биржи: {notional:.6f} < {info.min_notional}")
 
-        tp = ExchangeAdapter.round_price(pos.tp_price, info.tick_size, info.price_precision)
-        sl = ExchangeAdapter.round_price(pos.sl_price, info.tick_size, info.price_precision)
+        tp_raw = pos.tp_price
+        sl_raw = pos.sl_price
+        tp_direction = "down" if side == "LONG" else "up"
+        sl_direction = "up" if side == "LONG" else "down"
+        tp = ExchangeAdapter.round_price(tp_raw, info.tick_size, info.price_precision, direction=tp_direction)
+        sl = ExchangeAdapter.round_price(sl_raw, info.tick_size, info.price_precision, direction=sl_direction)
+
+        LOGGER.info(
+            "LIVE rounding pair_id=%s %s %s | entry_price=%.10f qty_raw=%.10f qty_final=%.10f tp_raw=%.10f tp_final=%.10f sl_raw=%.10f sl_final=%.10f tick_size=%.10f step_size=%.10f",
+            pair_id,
+            exchange,
+            symbol,
+            pos.entry_price,
+            qty_raw,
+            qty,
+            tp_raw,
+            tp,
+            sl_raw,
+            sl,
+            info.tick_size,
+            info.step_size,
+        )
 
         adapter.set_leverage(symbol, pos.leverage)
         entry_side = "buy" if side == "LONG" else "sell"

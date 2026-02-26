@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.exchange_adapter import ExchangeAdapter
 from src.core.security import CredentialCipher, DecryptionError, SecretKeyError
 from src.storage.repository import Repository
 
@@ -52,39 +53,18 @@ class ConnectionWorker(QRunnable):
             self.signals.error.emit(self.exchange, f"Ошибка подключения: {exc}")
 
     def _test_connection(self) -> str:
-        exchange_name = self.exchange.lower()
-        exchange_class = getattr(ccxt, exchange_name)
-
-        config: dict[str, object] = {
-            "apiKey": self.credentials.api_key,
-            "secret": self.credentials.api_secret,
-            "enableRateLimit": True,
-        }
-        if self.credentials.password:
-            config["password"] = self.credentials.password
-
-        method = "fetch_balance"
-        if self.exchange == "BINANCE":
-            config["options"] = {"defaultType": "future"}
-            method = "fetch_balance(defaultType=future)"
-        elif self.exchange == "BYBIT":
-            config["options"] = {"defaultType": "swap"}
-            method = "fetch_balance(defaultType=swap)"
-
-        client = exchange_class(config)
-        LOGGER.info("Проверка API-подключения для %s методом %s", self.exchange, method)
-
-        balance = client.fetch_balance()
-        usdt = None
-        total = balance.get("total") if isinstance(balance, dict) else None
-        if isinstance(total, dict):
-            usdt = total.get("USDT")
-
-        if usdt is not None:
-            return f"Подключение успешно. Баланс USDT: {usdt}"
-        if self.exchange in {"MEXC", "HTX"}:
-            return "Подключение успешно. Выполнена spot-проверка fetch_balance()."
-        return "Подключение успешно. Баланс получен."
+        LOGGER.info("Проверка API-подключения для %s (spot+futures)", self.exchange)
+        ok, message = ExchangeAdapter.test_connection(
+            self.exchange,
+            {
+                "api_key": self.credentials.api_key,
+                "api_secret": self.credentials.api_secret,
+                "password": self.credentials.password,
+            },
+        )
+        if not ok:
+            raise RuntimeError(message)
+        return message
 
 
 class ExchangeApiPanel(QWidget):

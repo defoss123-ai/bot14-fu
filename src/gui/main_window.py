@@ -49,12 +49,12 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.stats_tab, "Статистика")
         tabs.addTab(self.logs_tab, "Логи")
 
-        self.strategy_tab.settings_changed.connect(self.pairs_tab.load_pairs)
+        self.strategy_tab.settings_changed.connect(self.pairs_tab.refresh_pairs_table)
         self.strategy_tab.settings_changed.connect(lambda: self._set_mode_label(self.repository.get_setting("trading_mode") or "PAPER"))
-        self.filters_tab.settings_changed.connect(self.pairs_tab.load_pairs)
+        self.filters_tab.settings_changed.connect(self.pairs_tab.refresh_pairs_table)
         self.strategy_tab.live_mode_requested.connect(self._confirm_live_mode)
         self.strategy_tab.live_autostart_requested.connect(self._confirm_live_autostart_enable)
-        engine.pairs_updated.connect(self.pairs_tab.load_pairs)
+        engine.pairs_updated.connect(self.pairs_tab.refresh_pairs_table)
         engine.stats_updated.connect(self.stats_tab.refresh)
         engine.mode_changed.connect(self._set_mode_label)
         qt_log_handler.emitter.log_signal.connect(self.logs_tab.append_log)
@@ -150,5 +150,5 @@ class MainWindow(QMainWindow):
                 return
 
         for pair in pairs:
-            self.repository.set_pair_status(pair.id, "RUNNING")
-        self.pairs_tab.load_pairs()
+            self.repository.update_pair_status(pair.id, "RUNNING")
+        self.pairs_tab.refresh_pairs_table()

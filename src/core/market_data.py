@@ -6,8 +6,9 @@ import logging
 import threading
 import time
 
-import ccxt
 import pandas as pd
+
+from src.core.exchange_adapter import ExchangeAdapter
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ class MarketDataService:
         self.limit = min(limit, 300)
         self._active_pairs: dict[int, tuple[str, str]] = {}
         self._snapshots: dict[int, MarketSnapshot] = {}
-        self._clients: dict[str, ccxt.Exchange] = {}
+        self._clients: dict[str, ExchangeAdapter] = {}
         self._exchange_health: dict[str, str] = {"BINANCE": "WARN", "BYBIT": "WARN", "MEXC": "WARN", "HTX": "WARN"}
         self._last_update: datetime | None = None
         self._failed_pairs: set[int] = set()
@@ -111,11 +112,10 @@ class MarketDataService:
                     self._exchange_health[exchange] = "ERROR"
             time.sleep(0.1)
 
-    def _client(self, exchange: str) -> ccxt.Exchange:
-        ex = exchange.lower()
+    def _client(self, exchange: str) -> ExchangeAdapter:
+        ex = exchange.upper()
         if ex not in self._clients:
-            exchange_class = getattr(ccxt, ex)
-            self._clients[ex] = exchange_class({"enableRateLimit": True})
+            self._clients[ex] = ExchangeAdapter(ex, {})
         return self._clients[ex]
 
     def _fetch_pair_snapshot(self, exchange: str, symbol: str) -> MarketSnapshot | None:

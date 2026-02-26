@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import Select, case, func, select
 from sqlalchemy.orm import Session
 
+from src.core.dto import ApiCredentialDTO, PairDTO
 from src.core.models import ApiCredential, DailyStat, Pair, Setting, Trade
 from src.storage.db import DATA_DIR
 
@@ -83,19 +84,29 @@ class Repository:
             if pair:
                 session.delete(pair)
 
-    def set_pair_status(self, pair_id: int, status: str) -> Pair | None:
+    def update_pair_status(self, pair_id: int, status: str) -> None:
         if status not in PAIR_STATUSES:
             raise ValueError(f"Неизвестный статус пары: {status}")
         with self._session() as session:
             pair = session.get(Pair, pair_id)
             if not pair:
-                return None
+                return
             pair.status = status
             pair.updated_at = datetime.utcnow()
             session.add(pair)
-            session.flush()
-            session.refresh(pair)
-            return pair
+
+    def set_pair_status(self, pair_id: int, status: str) -> PairDTO | None:
+        self.update_pair_status(pair_id, status)
+        return self.get_pair_by_id(pair_id)
+
+    def update_pair_cycle(self, pair_id: int, cycle: int) -> None:
+        with self._session() as session:
+            pair = session.get(Pair, pair_id)
+            if not pair:
+                return
+            pair.cycle = cycle
+            pair.updated_at = datetime.utcnow()
+            session.add(pair)
 
     def reset_unsafe_statuses_to_stopped(self) -> int:
         with self._session() as session:
@@ -133,26 +144,26 @@ class Repository:
                 session.add(pair)
 
     def mark_in_position(self, pair_id: int) -> None:
-        self.set_pair_status(pair_id, "IN_POSITION")
+        self.update_pair_status(pair_id, "IN_POSITION")
 
     def mark_error(self, pair_id: int) -> None:
-        self.set_pair_status(pair_id, "ERROR")
+        self.update_pair_status(pair_id, "ERROR")
 
     def reset_pair_error(self, pair_id: int) -> bool:
-        pair = self.get_pair(pair_id)
+        pair = self.get_pair_by_id(pair_id)
         if not pair or pair.status != "ERROR":
             return False
-        self.set_pair_status(pair_id, "STOPPED")
+        self.update_pair_status(pair_id, "STOPPED")
         return True
 
-    def get_pairs_by_status(self, statuses: list[str]) -> list[Pair]:
+    def get_pairs_by_status(self, statuses: list[str]) -> list[PairDTO]:
         with self._session() as session:
             stmt: Select[tuple[Pair]] = select(Pair).where(Pair.status.in_(statuses)).order_by(Pair.id)
-            return list(session.scalars(stmt).all())
+            return [to_pair_dto(p) for p in session.scalars(stmt).all()]
 
-    def list_autostart_pairs(self) -> list[Pair]:
+    def list_autostart_pairs(self) -> list[PairDTO]:
         with self._session() as session:
-            return list(session.scalars(select(Pair).where(Pair.autostart.is_(True)).order_by(Pair.id)).all())
+            return [to_pair_dto(p) for p in session.scalars(select(Pair).where(Pair.autostart.is_(True)).order_by(Pair.id)).all()]
 
     def set_pair_config(self, pair_id: int, config_json: str | None, autostart: bool) -> None:
         with self._session() as session:
@@ -165,7 +176,7 @@ class Repository:
             session.add(pair)
 
     def get_pair_config_dict(self, pair_id: int) -> dict | None:
-        pair = self.get_pair(pair_id)
+        pair = self.get_pair_by_id(pair_id)
         if not pair or not pair.config_json:
             return None
         try:
@@ -223,25 +234,27 @@ class Repository:
             return default
 
     def get_setting_bool(self, key: str, default: bool) -> bool:
-        value = self.get_setting(key)
-        return default if value is None else value.lower() in {"1", "true", "yes", "on"}
+        value = (self.get_setting(key) or str(default)).strip().lower()
+        return value in {"1", "true", "yes", "on"}
 
     def set_setting(self, key: str, value: str) -> None:
         with self._session() as session:
-            setting = session.get(Setting, key)
-            if setting is None:
-                session.add(Setting(key=key, value=value))
+            row = session.get(Setting, key)
+            if row is None:
+                row = Setting(key=key, value=value)
             else:
-                setting.value = value
-                session.add(setting)
+                row.value = value
+            session.add(row)
 
     def ensure_default_settings(self) -> None:
         defaults = {
-            "max_concurrent_positions": "2",
-            "paper_trading_enabled": "true",
             "trading_mode": "PAPER",
+            "paper_trading_enabled": "true",
+            "max_concurrent_positions": "2",
             "entry_timeframe": "1m",
             "context_timeframe": "15m",
+            "strategy_name": "Trend Pullback",
+            "direction": "BOTH",
             "leverage": "10",
             "margin_usdt": "10",
             "tp_margin_pct": "5",
@@ -259,81 +272,113 @@ class Repository:
             "autostart_live_enabled": "false",
         }
         with self._session() as session:
-            for key, value in defaults.items():
-                if session.get(Setting, key) is None:
-                    session.add(Setting(key=key, value=value))
+            for k, v in defaults.items():
+                if session.get(Setting, k) is None:
+                    session.add(Setting(key=k, value=v))
 
-    def save_trade_and_update_pair(self, trade_data: TradeCreate, status_after_close: str) -> None:
+    def save_trade_and_update_pair(self, trade: TradeCreate, status_after_close: str = "RUNNING") -> None:
         if status_after_close not in PAIR_STATUSES:
-            raise ValueError("Некорректный статус после закрытия")
+            raise ValueError(f"Неизвестный статус после закрытия: {status_after_close}")
+
         with self._session() as session:
-            pair = session.get(Pair, trade_data.pair_id)
-            if not pair:
+            trade_row = Trade(
+                pair_id=trade.pair_id,
+                mode=trade.mode,
+                exchange=trade.exchange,
+                symbol=trade.symbol,
+                side=trade.side,
+                entry_price=trade.entry_price,
+                exit_price=trade.exit_price,
+                qty=trade.qty,
+                pnl_usdt=trade.pnl_usdt,
+                pnl_pct=trade.pnl_pct,
+                exit_reason=trade.exit_reason,
+                opened_at=trade.opened_at,
+                closed_at=trade.closed_at,
+                entry_order_id=trade.entry_order_id,
+                tp_order_id=trade.tp_order_id,
+                sl_order_id=trade.sl_order_id,
+            )
+            session.add(trade_row)
+
+            pair = session.get(Pair, trade.pair_id)
+            if pair is None:
                 return
-            session.add(Trade(**trade_data.__dict__))
-            pair.pnl_usdt += trade_data.pnl_usdt
-            pair.pnl_pct += trade_data.pnl_pct
-            pair.closed_trades += 1
             pair.status = status_after_close
+            pair.pnl_usdt = float(pair.pnl_usdt) + trade.pnl_usdt
+            pair.closed_trades = int(pair.closed_trades) + 1
+            pair.pnl_pct = (pair.pnl_usdt / (pair.closed_trades * 10.0)) * 100 if pair.closed_trades else 0.0
             pair.updated_at = datetime.utcnow()
             session.add(pair)
 
-            day = trade_data.closed_at.date()
+            day = trade.closed_at.date()
             daily = session.get(DailyStat, day)
             if daily is None:
-                daily = DailyStat(date=day, pnl_usdt=0.0, trades_count=0, winrate=0.0)
-            daily.pnl_usdt += trade_data.pnl_usdt
-            daily.trades_count += 1
-            wins_expr = select(func.count(Trade.id)).where(func.date(Trade.closed_at) == str(day), Trade.pnl_usdt > 0)
-            wins = session.scalar(wins_expr) or 0
-            daily.winrate = (wins / daily.trades_count) * 100 if daily.trades_count else 0.0
+                daily = DailyStat(date=day, pnl_usdt=trade.pnl_usdt, trades_count=1, winrate=100.0 if trade.pnl_usdt > 0 else 0.0)
+            else:
+                daily.pnl_usdt = float(daily.pnl_usdt) + trade.pnl_usdt
+                daily.trades_count = int(daily.trades_count) + 1
+                wins = session.scalar(
+                    select(func.count(Trade.id)).where(
+                        Trade.closed_at >= datetime.combine(day, datetime.min.time()),
+                        Trade.closed_at <= datetime.combine(day, datetime.max.time()),
+                        Trade.pnl_usdt > 0,
+                    )
+                )
+                daily.winrate = (wins / daily.trades_count) * 100 if daily.trades_count else 0.0
             session.add(daily)
 
-    def _stats_base_subquery(self, mode_filter: str):
-        base = select(Trade)
-        if mode_filter in {"PAPER", "LIVE"}:
-            base = base.where(Trade.mode == mode_filter)
-        return base.subquery()
-
-    def get_trade_stats(self, mode_filter: str = "ALL") -> dict[str, float]:
+    def get_stats_overview(self, mode_filter: str = "ALL") -> dict:
         with self._session() as session:
-            sub = self._stats_base_subquery(mode_filter)
-            pnl_col = sub.c.pnl_usdt
-            trades_count = session.scalar(select(func.count()).select_from(sub)) or 0
-            total_pnl = float(session.scalar(select(func.coalesce(func.sum(pnl_col), 0.0))) or 0.0)
-            wins = float(session.scalar(select(func.count()).select_from(sub).where(pnl_col > 0)) or 0.0)
-            avg_win = float(session.scalar(select(func.coalesce(func.avg(pnl_col), 0.0)).select_from(sub).where(pnl_col > 0)) or 0.0)
-            avg_loss = float(session.scalar(select(func.coalesce(func.avg(pnl_col), 0.0)).select_from(sub).where(pnl_col < 0)) or 0.0)
-            gross_profit = float(session.scalar(select(func.coalesce(func.sum(pnl_col), 0.0)).select_from(sub).where(pnl_col > 0)) or 0.0)
-            gross_loss_abs = abs(float(session.scalar(select(func.coalesce(func.sum(pnl_col), 0.0)).select_from(sub).where(pnl_col < 0)) or 0.0))
-            winrate = (wins / trades_count) * 100 if trades_count else 0.0
-            pf = gross_profit / gross_loss_abs if gross_loss_abs else (999.0 if gross_profit > 0 else 0.0)
+            stmt = select(
+                func.count(Trade.id),
+                func.coalesce(func.sum(Trade.pnl_usdt), 0.0),
+                func.coalesce(func.sum(case((Trade.pnl_usdt > 0, 1), else_=0)), 0),
+                func.coalesce(func.avg(case((Trade.pnl_usdt > 0, Trade.pnl_usdt), else_=None)), 0.0),
+                func.coalesce(func.avg(case((Trade.pnl_usdt < 0, Trade.pnl_usdt), else_=None)), 0.0),
+                func.coalesce(func.max(Trade.pnl_usdt), 0.0),
+                func.coalesce(func.min(Trade.pnl_usdt), 0.0),
+            )
+            if mode_filter in {"PAPER", "LIVE"}:
+                stmt = stmt.where(Trade.mode == mode_filter)
+            trades_count, pnl_total, wins, avg_win, avg_loss, max_win, max_loss = session.execute(stmt).one()
+            losses = (trades_count or 0) - (wins or 0)
+            winrate = ((wins or 0) / trades_count) * 100 if trades_count else 0.0
 
-            # max drawdown from cumulative pnl
-            rows = session.execute(select(sub.c.closed_at, sub.c.pnl_usdt).order_by(sub.c.closed_at)).all()
+            gross_profit = session.scalar(
+                select(func.coalesce(func.sum(Trade.pnl_usdt), 0.0)).where(Trade.pnl_usdt > 0, Trade.mode == mode_filter)
+            ) if mode_filter in {"PAPER", "LIVE"} else session.scalar(select(func.coalesce(func.sum(Trade.pnl_usdt), 0.0)).where(Trade.pnl_usdt > 0))
+            gross_loss = session.scalar(
+                select(func.coalesce(func.sum(Trade.pnl_usdt), 0.0)).where(Trade.pnl_usdt < 0, Trade.mode == mode_filter)
+            ) if mode_filter in {"PAPER", "LIVE"} else session.scalar(select(func.coalesce(func.sum(Trade.pnl_usdt), 0.0)).where(Trade.pnl_usdt < 0))
+            profit_factor = abs(gross_profit / gross_loss) if gross_loss else (999.0 if gross_profit else 0.0)
+
+            trades = session.scalars(select(Trade).order_by(Trade.closed_at)).all()
+            if mode_filter in {"PAPER", "LIVE"}:
+                trades = [t for t in trades if t.mode == mode_filter]
+
             equity = 0.0
             peak = 0.0
             max_dd = 0.0
-            for _, pnl in rows:
-                equity += float(pnl)
+            for t in trades:
+                equity += t.pnl_usdt
                 peak = max(peak, equity)
-                max_dd = min(max_dd, equity - peak)
+                dd = peak - equity
+                max_dd = max(max_dd, dd)
 
             return {
-                "total_pnl_usdt": total_pnl,
-                "winrate_pct": winrate,
-                "avg_profit": avg_win,
-                "avg_loss": avg_loss,
-                "trades_count": float(trades_count),
-                "profit_factor": pf,
-                "max_drawdown": abs(max_dd),
+                "trades_count": int(trades_count or 0),
+                "wins": int(wins or 0),
+                "losses": int(losses or 0),
+                "winrate": float(winrate),
+                "pnl_usdt": float(pnl_total or 0.0),
+                "avg_win": float(avg_win or 0.0),
+                "avg_loss": float(avg_loss or 0.0),
+                "max_win": float(max_win or 0.0),
+                "max_loss": float(max_loss or 0.0),
+                "profit_factor": float(profit_factor),
+                "max_drawdown": float(max_dd),
             }
-
-    def get_mode_stats(self) -> dict[str, dict[str, float]]:
-        return {
-            "PAPER": self.get_trade_stats("PAPER"),
-            "LIVE": self.get_trade_stats("LIVE"),
-        }
 
     def get_daily_stats_table(self) -> list[dict]:
         with self._session() as session:
@@ -378,10 +423,11 @@ class Repository:
         return path
 
     def save_api_credentials(self, exchange: str, api_key_enc: str, api_secret_enc: str, password_enc: str | None) -> None:
+        clean_exchange = exchange.strip().upper()
         with self._session() as session:
-            cred = session.get(ApiCredential, exchange)
+            cred = session.get(ApiCredential, clean_exchange)
             if cred is None:
-                cred = ApiCredential(exchange=exchange, api_key_enc=api_key_enc, api_secret_enc=api_secret_enc, password_enc=password_enc)
+                cred = ApiCredential(exchange=clean_exchange, api_key_enc=api_key_enc, api_secret_enc=api_secret_enc, password_enc=password_enc)
             else:
                 cred.api_key_enc = api_key_enc
                 cred.api_secret_enc = api_secret_enc
@@ -390,8 +436,9 @@ class Repository:
             session.add(cred)
 
     def mark_api_test_success(self, exchange: str) -> None:
+        clean_exchange = exchange.strip().upper()
         with self._session() as session:
-            cred = session.get(ApiCredential, exchange)
+            cred = session.get(ApiCredential, clean_exchange)
             if cred:
                 cred.last_test_ok_at = datetime.utcnow()
                 cred.updated_at = datetime.utcnow()
@@ -399,22 +446,27 @@ class Repository:
 
     def api_test_recent_ok(self, exchange: str) -> bool:
         ttl = self.get_setting_int("api_test_ttl_minutes", 60)
+        clean_exchange = exchange.strip().upper()
         with self._session() as session:
-            cred = session.get(ApiCredential, exchange)
+            cred = session.get(ApiCredential, clean_exchange)
             if not cred or not cred.last_test_ok_at:
                 return False
             return datetime.utcnow() - cred.last_test_ok_at <= timedelta(minutes=ttl)
 
-    def get_api_credentials(self, exchange: str) -> ApiCredential | None:
+    def get_api_credentials(self, exchange: str) -> ApiCredentialDTO | None:
+        clean_exchange = exchange.strip().upper()
         with self._session() as session:
-            return session.get(ApiCredential, exchange)
+            cred = session.get(ApiCredential, clean_exchange)
+            return to_api_credential_dto(cred) if cred else None
 
     def has_api_credentials(self, exchange: str) -> bool:
+        clean_exchange = exchange.strip().upper()
         with self._session() as session:
-            return session.get(ApiCredential, exchange) is not None
+            return session.get(ApiCredential, clean_exchange) is not None
 
     def delete_api_credentials(self, exchange: str) -> None:
+        clean_exchange = exchange.strip().upper()
         with self._session() as session:
-            cred = session.get(ApiCredential, exchange)
+            cred = session.get(ApiCredential, clean_exchange)
             if cred:
                 session.delete(cred)

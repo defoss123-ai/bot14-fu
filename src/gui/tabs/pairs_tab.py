@@ -76,10 +76,10 @@ class PairsTab(QWidget):
         layout.addWidget(self.table)
         layout.addLayout(buttons_layout)
 
-        self.load_pairs()
+        self.refresh_pairs_table()
 
-    def load_pairs(self) -> None:
-        pairs = self.repository.list_pairs()
+    def refresh_pairs_table(self, select_pair_id: int | None = None) -> None:
+        pairs = self.repository.get_all_pairs()
         self.table.setRowCount(len(pairs))
         for row, pair in enumerate(pairs):
             item = QTableWidgetItem(pair.symbol)
@@ -91,6 +91,11 @@ class PairsTab(QWidget):
             self.table.setItem(row, 4, QTableWidgetItem(f"{pair.pnl_pct:.2f}"))
             self.table.setItem(row, 5, QTableWidgetItem(str(pair.closed_trades)))
         self.table.resizeColumnsToContents()
+        if select_pair_id is not None:
+            self._select_pair_row(select_pair_id)
+
+    def load_pairs(self) -> None:
+        self.refresh_pairs_table()
 
     def _selected_pair_id(self) -> int | None:
         rows = self.table.selectionModel().selectedRows()
@@ -99,6 +104,14 @@ class PairsTab(QWidget):
         item = self.table.item(rows[0].row(), 0)
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
+    def _select_pair_row(self, pair_id: int) -> None:
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == pair_id:
+                self.table.selectRow(row)
+                self.table.scrollToItem(item)
+                return
+
     def add_pair(self) -> None:
         dialog = PairDialog(self.repository.has_api_credentials, self)
         if dialog.exec() != PairDialog.DialogCode.Accepted:
@@ -106,7 +119,7 @@ class PairsTab(QWidget):
         try:
             pair = self.repository.add_pair(dialog.exchange, dialog.symbol)
             LOGGER.info("Добавлена пара: %s %s", pair.exchange, pair.symbol)
-            self.load_pairs()
+            self.refresh_pairs_table(select_pair_id=pair.id)
         except DuplicatePairError:
             QMessageBox.warning(self, "Ошибка", "Такая пара для выбранной биржи уже существует.")
         except Exception as exc:
@@ -118,7 +131,7 @@ class PairsTab(QWidget):
             QMessageBox.information(self, "Внимание", "Выберите пару для удаления.")
             return
         self.repository.delete_pair(pair_id)
-        self.load_pairs()
+        self.refresh_pairs_table()
 
     def start_selected_pair(self) -> None:
         self._change_selected_status("RUNNING", "запущена")
@@ -131,14 +144,15 @@ class PairsTab(QWidget):
         if pair_id is None:
             QMessageBox.information(self, "Внимание", "Выберите пару.")
             return
-        pair = self.repository.set_pair_status(pair_id, status)
+        pair = self.repository.get_pair_by_id(pair_id)
+        self.repository.update_pair_status(pair_id, status)
         if pair:
             LOGGER.info("Пара %s %s: %s", pair.exchange, pair.symbol, action_word)
-        self.load_pairs()
+        self.refresh_pairs_table()
 
     def stop_all_pairs(self) -> None:
         self.repository.stop_all_pairs()
-        self.load_pairs()
+        self.refresh_pairs_table()
 
     def close_selected_position(self) -> None:
         pair_id = self._selected_pair_id()
@@ -150,13 +164,13 @@ class PairsTab(QWidget):
             QMessageBox.information(self, "Информация", message)
         else:
             QMessageBox.warning(self, "Ошибка", message)
-        self.load_pairs()
+        self.refresh_pairs_table()
 
     def start_all_pairs(self) -> None:
-        for pair in self.repository.list_pairs():
+        for pair in self.repository.get_all_pairs():
             if pair.status == "STOPPED":
-                self.repository.set_pair_status(pair.id, "RUNNING")
-        self.load_pairs()
+                self.repository.update_pair_status(pair.id, "RUNNING")
+        self.refresh_pairs_table()
 
     def open_pair_settings(self) -> None:
         pair_id = self._selected_pair_id()
@@ -179,7 +193,7 @@ class PairsTab(QWidget):
         config_json, autostart = dialog.to_result()
         self.repository.set_pair_config(pair_id, config_json, autostart)
         LOGGER.info("Настройки пары сохранены: %s %s", pair.exchange, pair.symbol)
-        self.load_pairs()
+        self.refresh_pairs_table()
 
     def reset_selected_error(self) -> None:
         pair_id = self._selected_pair_id()
@@ -190,7 +204,7 @@ class PairsTab(QWidget):
             QMessageBox.information(self, "Информация", "Ошибка сброшена. Статус установлен в STOPPED.")
         else:
             QMessageBox.warning(self, "Внимание", "У выбранной пары нет статуса ERROR.")
-        self.load_pairs()
+        self.refresh_pairs_table()
 
     def restart_engine(self) -> None:
         self.restart_engine_cb()
